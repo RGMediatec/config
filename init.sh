@@ -130,6 +130,7 @@ if [[ -x "$TPM_DIR/bin/install_plugins" ]]; then
     }
 fi
 
+
 ####################
 # SSH configuration
 ####################
@@ -140,42 +141,351 @@ SSH_DIR="$TARGET_HOME/.ssh"
 AUTHORIZED_KEYS="$SSH_DIR/authorized_keys"
 SSH_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIArKDvXiBMJ7QmccKV+p4CdCCsXlz2kXJ5P/XnKmEoa6 philipp@rgmediatec"
 
-install -d -m 700 "$SSH_DIR"
+SSHD="/usr/sbin/sshd"
+SSHD_CONFIG_DIR="/etc/ssh/sshd_config.d"
+SSH_HARDENING_CONF="$SSHD_CONFIG_DIR/00-hardening.conf"
+SSH_SECURITY_CONF="$SSHD_CONFIG_DIR/01-security.conf"
+SSH_LEGACY_CONF="$SSHD_CONFIG_DIR/99-rgmediatec-init.conf"
+
+####################
+# Authorized keys
+####################
+
+install -d -o root -g root -m 700 "$SSH_DIR"
 touch "$AUTHORIZED_KEYS"
+chown root:root "$AUTHORIZED_KEYS"
 chmod 600 "$AUTHORIZED_KEYS"
 
 if ! grep -qxF "$SSH_KEY" "$AUTHORIZED_KEYS"; then
-    printf '%s\n' "$SSH_KEY" >> "$AUTHORIZED_KEYS"
+    printf '\n%s\n' "$SSH_KEY" >> "$AUTHORIZED_KEYS"
     echo "SSH public key added."
 else
     echo "SSH public key already exists."
 fi
 
-# Use an SSH configuration drop-in instead of editing sshd_config
-# directly. This is safer and easier to maintain.
-mkdir -p /etc/ssh/sshd_config.d
+####################
+# SSH hardening
+####################
 
-cat > /etc/ssh/sshd_config.d/99-rgmediatec-init.conf <<'EOF'
+(
+    set -Eeuo pipefail
+
+    # Backup SSH configuration.
+    SSH_BACKUP="$(mktemp -d /root/ssh-backup-$(date +%F-%H%M%S)-XXXXXX)"
+    cp -a /etc/ssh/. "$SSH_BACKUP/"
+
+    echo "SSH configuration backup: $SSH_BACKUP"
+
+    # Restore managed configuration files on failure.
+    rollback_ssh() {
+        local file
+
+        echo "ERROR: Restoring previous SSH configuration ..."
+
+        for file in \
+            00-hardening.conf \
+            01-security.conf \
+            99-rgmediatec-init.conf
+        do
+            if [[ -f "$SSH_BACKUP/sshd_config.d/$file" ]]; then
+                cp -a "$SSH_BACKUP/sshd_config.d/$file" \
+                    "$SSHD_CONFIG_DIR/$file"
+            else
+                rm -f "$SSHD_CONFIG_DIR/$file"
+            fi
+        done
+
+        echo "Previous SSH configuration restored."
+    }
+
+    trap '
+        rc=$?
+        if (( rc != 0 )); then
+            rollback_ssh
+        fi
+        exit "$rc"
+    ' EXIT
+
+    mkdir -p "$SSHD_CONFIG_DIR"
+    install -d -m 755 /run/sshd
+
+    ####################
+    # Host keys
+    ####################
+
+    # Generate missing host keys only.
+    # Never replace existing host keys.
+
+    if [[ ! -f /etc/ssh/ssh_host_ed25519_key ]]; then
+        echo "Generating ED25519 host key ..."
+        ssh-keygen -q -t ed25519 \
+            -f /etc/ssh/ssh_host_ed25519_key -N ""
+    fi
+
+    if [[ ! -f /etc/ssh/ssh_host_rsa_key ]]; then
+        echo "Generating 4096-bit RSA host key ..."
+        ssh-keygen -q -t rsa -b 4096 \
+            -f /etc/ssh/ssh_host_rsa_key -N ""
+    fi
+
+    RSA_BITS="$(
+        ssh-keygen -lf /etc/ssh/ssh_host_rsa_key |
+        awk '{print $1}'
+    )"
+
+    ####################
+    # Detect SSH capabilities
+    ####################
+
+    echo "Detecting OpenSSH capabilities ..."
+
+    ssh -V
+
+    SUPPORTED_KEX="$(ssh -Q kex)"
+    SUPPORTED_OPTIONS="$("$SSHD" -T -f /dev/null)"
+
+    supports_option() {
+        grep -qi "^${1} " <<< "$SUPPORTED_OPTIONS"
+    }
+
+    select_algorithms() {
+        local supported="$1"
+        local algorithm
+        local selected=()
+
+        shift
+
+        for algorithm in "$@"; do
+            if grep -qxF "$algorithm" <<< "$supported"; then
+                selected+=("$algorithm")
+            fi
+        done
+
+        local IFS=,
+        printf '%s' "${selected[*]}"
+    }
+
+    ####################
+    # Post-quantum KEX
+    ####################
+
+    KEX_ALGORITHMS="$(
+        select_algorithms "$SUPPORTED_KEX" \
+            mlkem768x25519-sha256 \
+            sntrup761x25519-sha512 \
+            sntrup761x25519-sha512@openssh.com
+    )"
+
+    if [[ -z "$KEX_ALGORITHMS" ]]; then
+        echo "ERROR: No supported post-quantum KEX algorithms."
+        echo "Please upgrade OpenSSH before applying hardening."
+        exit 1
+    fi
+
+    echo "Selected KEX algorithms: $KEX_ALGORITHMS"
+
+    ####################
+    # Cryptographic hardening
+    ####################
+
+    echo "Writing $SSH_HARDENING_CONF ..."
+
+    cat > "$SSH_HARDENING_CONF" <<EOF
+# Managed by RGMediatec server-init
+# Cryptographic SSH hardening
+
+# Host keys
+HostKey /etc/ssh/ssh_host_ed25519_key
+EOF
+
+    if (( RSA_BITS >= 3072 )); then
+        echo "HostKey /etc/ssh/ssh_host_rsa_key" \
+            >> "$SSH_HARDENING_CONF"
+    else
+        echo "WARNING: RSA host key is smaller than 3072 bits."
+        echo "Existing RSA key will be preserved but not offered."
+    fi
+
+    cat >> "$SSH_HARDENING_CONF" <<EOF
+
+# Hybrid post-quantum key exchange only
+KexAlgorithms $KEX_ALGORITHMS
+
+# Encryption
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+
+# Message authentication
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+
+# Host key algorithms
+HostKeyAlgorithms ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+
+# Certificate signature algorithms
+CASignatureAlgorithms sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+
+# Public key authentication algorithms
+PubkeyAcceptedAlgorithms sk-ssh-ed25519-cert-v01@openssh.com,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+
+# Disable unused authentication mechanisms
+GSSAPIAuthentication no
+HostbasedAuthentication no
+EOF
+
+    if supports_option RequiredRSASize; then
+        printf '\n# Minimum RSA key size\nRequiredRSASize 3072\n' \
+            >> "$SSH_HARDENING_CONF"
+    else
+        echo "WARNING: RequiredRSASize is not supported."
+    fi
+
+    if supports_option GSSAPIKeyExchange; then
+        echo "GSSAPIKeyExchange no" \
+            >> "$SSH_HARDENING_CONF"
+    fi
+
+    ####################
+    # Authentication and security
+    ####################
+
+    echo "Writing $SSH_SECURITY_CONF ..."
+
+    cat > "$SSH_SECURITY_CONF" <<'EOF'
+# Managed by RGMediatec server-init
+# SSH authentication and connection security
+
+# Authentication
+PermitRootLogin prohibit-password
 PubkeyAuthentication yes
 PasswordAuthentication no
 KbdInteractiveAuthentication no
-PermitRootLogin prohibit-password
+PermitEmptyPasswords no
+StrictModes yes
+
+# Authentication limits
+MaxAuthTries 3
+LoginGraceTime 30
+
+# Unauthenticated connection limits
+MaxStartups 10:30:60
+
+# Disable unused functionality
+X11Forwarding no
+PermitUserEnvironment no
+PermitTunnel no
+AllowAgentForwarding no
+
+# Logging
+LogLevel VERBOSE
 EOF
 
-# Validate configuration before reloading SSH.
-if /usr/sbin/sshd -t; then
-    if systemctl list-unit-files ssh.service >/dev/null 2>&1; then
-        systemctl reload ssh.service
-    elif systemctl list-unit-files sshd.service >/dev/null 2>&1; then
-        systemctl reload sshd.service
-    else
-        echo "Warnung: Kein ssh.service oder sshd.service gefunden."
+    # Version-dependent connection protection.
+    if supports_option PerSourceMaxStartups; then
+        echo "PerSourceMaxStartups 5" \
+            >> "$SSH_SECURITY_CONF"
     fi
-else
-    echo "Fehler: Die SSH-Konfiguration ist ungültig."
-    echo "Die SSH-Konfiguration wurde nicht neu geladen."
-    exit 1
-fi
+
+    if supports_option PerSourceNetBlockSize; then
+        echo "PerSourceNetBlockSize 32:128" \
+            >> "$SSH_SECURITY_CONF"
+    fi
+
+    if supports_option PerSourcePenalties; then
+        echo "PerSourcePenalties yes" \
+            >> "$SSH_SECURITY_CONF"
+    fi
+
+    ####################
+    # Permissions and cleanup
+    ####################
+
+    chown root:root \
+        "$SSH_HARDENING_CONF" \
+        "$SSH_SECURITY_CONF"
+
+    chmod 644 \
+        "$SSH_HARDENING_CONF" \
+        "$SSH_SECURITY_CONF"
+
+    # Remove obsolete configuration from previous init versions.
+    rm -f "$SSH_LEGACY_CONF"
+
+    ####################
+    # Validate SSH configuration
+    ####################
+
+    echo "Validating SSH configuration ..."
+
+    "$SSHD" -t
+
+    EFFECTIVE_CONFIG="$("$SSHD" -T)"
+
+    verify_setting() {
+        if ! grep -qxF "$1" <<< "$EFFECTIVE_CONFIG"; then
+            echo "ERROR: Expected SSH setting not applied: $1"
+            exit 1
+        fi
+    }
+
+    verify_setting "kexalgorithms $KEX_ALGORITHMS"
+    verify_setting "pubkeyauthentication yes"
+    verify_setting "passwordauthentication no"
+    verify_setting "kbdinteractiveauthentication no"
+    verify_setting "permitemptypasswords no"
+    verify_setting "x11forwarding no"
+    verify_setting "allowagentforwarding no"
+    verify_setting "maxauthtries 3"
+    verify_setting "logingracetime 30"
+
+    if ! grep -qE \
+        '^permitrootlogin (without-password|prohibit-password)$' \
+        <<< "$EFFECTIVE_CONFIG"; then
+        echo "ERROR: Unexpected PermitRootLogin setting."
+        exit 1
+    fi
+
+    if supports_option RequiredRSASize; then
+        verify_setting "requiredrsasize 3072"
+    fi
+
+    ####################
+    # Reload SSH service
+    ####################
+
+    echo "Reloading SSH service ..."
+
+    if systemctl is-active --quiet ssh.service; then
+        systemctl reload ssh.service
+    elif systemctl is-active --quiet sshd.service; then
+        systemctl reload sshd.service
+    elif systemctl is-active --quiet ssh.socket; then
+        echo "SSH socket activation detected."
+        echo "New SSH service instances will use the new configuration."
+    else
+        echo "ERROR: No active SSH service or socket found."
+        exit 1
+    fi
+
+    # Configuration successfully applied.
+    trap - EXIT
+
+    echo "SSH hardening completed successfully."
+    echo "SSH backup retained at: $SSH_BACKUP"
+)
+
+####################
+# Show effective SSH settings
+####################
+
+echo
+echo "Effective SSH security settings:"
+
+"$SSHD" -T | grep -E \
+    '^(kexalgorithms|ciphers|macs|hostkey|requiredrsasize|permitrootlogin|passwordauthentication|pubkeyauthentication|maxauthtries|maxstartups|persource)'
+
+echo
+echo "IMPORTANT: Test a new SSH connection before"
+echo "closing your current session."
+
 
 ####################
 # Aliases
