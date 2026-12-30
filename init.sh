@@ -269,20 +269,21 @@ fi
     # Post-quantum KEX
     ####################
 
-    KEX_ALGORITHMS="$(
-        select_algorithms "$SUPPORTED_KEX" \
-            mlkem768x25519-sha256 \
-            sntrup761x25519-sha512 \
-            sntrup761x25519-sha512@openssh.com
-    )"
+KEX_ALGORITHMS="$(
+    select_algorithms "$SUPPORTED_KEX" \
+        mlkem768x25519-sha256 \
+        sntrup761x25519-sha512 \
+        sntrup761x25519-sha512@openssh.com \
+        curve25519-sha256 \
+        curve25519-sha256@libssh.org
+)"
 
-    if [[ -z "$KEX_ALGORITHMS" ]]; then
-        echo "ERROR: No supported post-quantum KEX algorithms."
-        echo "Please upgrade OpenSSH before applying hardening."
-        exit 1
-    fi
+if [[ -z "$KEX_ALGORITHMS" ]]; then
+    echo "ERROR: No supported secure KEX algorithms."
+    exit 1
+fi
 
-    echo "Selected KEX algorithms: $KEX_ALGORITHMS"
+echo "Selected KEX algorithms: $KEX_ALGORITHMS"
 
     ####################
     # Cryptographic hardening
@@ -308,7 +309,7 @@ EOF
 
     cat >> "$SSH_HARDENING_CONF" <<EOF
 
-# Hybrid post-quantum key exchange only
+# Hybrid post-quantum and Curve25519 key exchange
 KexAlgorithms $KEX_ALGORITHMS
 
 # Encryption
